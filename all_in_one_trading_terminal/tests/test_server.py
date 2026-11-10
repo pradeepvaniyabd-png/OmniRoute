@@ -27,7 +27,8 @@ def web(base_env, db, tmp_path):
     env = {**base_env, "PAPER_DATA_SOURCES": "XAUUSD=yahoo:FAKE", "REQUIRE_KILLZONE": "false",
            "DXY_FILTER": "false", "ENABLED_STRATEGIES": "sweep_mss_fvg", "AUTO_START_BOT": "false",
            "NEWS_DIGEST_ENABLED": "false", "UI_REFRESH_SECONDS": "0.5", "CHART_REFRESH_SECONDS": "1",
-           "WEB_PASSWORD": PASSWORD, "WEB_SESSION_SECRET": "unit-test-secret-" + "x" * 32}
+           "WEB_PASSWORD": PASSWORD, "WEB_SESSION_SECRET": "unit-test-secret-" + "x" * 32,
+           "BACKTEST_WORKERS": "1"}
     settings = load_settings(env)
     now = datetime.now(UTC)
     ltf = bullish_frame(floor_time(now, 5) - timedelta(minutes=5 * 24))
@@ -239,3 +240,70 @@ def test_websocket_feed(web):
                 break
         else:
             pytest.fail("no incremental chart_tick received")
+
+
+# ------------------------------------------------------------ strategy lab --
+def wait_for_run(client, run_id: int, timeout: float = 60.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = client.get(f"/api/backtests/{run_id}").json()
+        if row["status"] != "RUNNING":
+            return row
+        time.sleep(0.2)
+    raise AssertionError(f"backtest #{run_id} did not finish")
+
+
+def test_lab_run_lifecycle(web):
+    client, _, _ = web
+    assert client.get("/api/backtests").status_code == 401
+    login(client)
+    sources = client.get("/api/backtests/sources").json()
+    assert sources["symbols"] == ["XAUUSD"] and sources["defaults"]["risk_percent"] == 1.0
+    assert {s["code"] for s in sources["setups"]} == {"sweep_mss_fvg", "order_block", "time_candle_breakout"}
+    bad = client.post("/api/backtests", json={"symbol": "XAUUSD", "source": "synthetic", "start": "2024-02-06", "end": "2024-02-01"})
+    assert bad.status_code == 422 and "after the start" in bad.json()["error"]
+    assert client.post("/api/backtests", json={"symbol": "XAUUSD", "start": "2024-02-01", "end": "2024-02-02",
+                                               "setups": ["nope"]}).status_code == 422
+    started = client.post("/api/backtests", json={"symbol": "XAUUSD", "source": "synthetic:2", "start": "2024-02-06T07:00",
+                                                  "end": "2024-02-06T13:00", "risk_percent": 0.5, "monte_carlo_runs": 200})
+    assert started.status_code == 200, started.text
+    run = wait_for_run(client, started.json()["id"])
+    assert run["status"] == "DONE", run.get("error")
+    assert run["result"]["config"]["risk_percent"] == 0.5 and "equity" in run["result"]
+    listed = client.get("/api/backtests").json()
+    assert listed["running"] is None and listed["items"][0]["id"] == run["id"]
+    assert "result" not in listed["items"][0] and listed["items"][0]["summary"]["symbol"] == "XAUUSD"
+    ready = client.get("/api/readiness").json()
+    assert ready["items"][0]["key"] == "real_data" and ready["items"][0]["status"] == "fail"  # synthetic only
+    assert not ready["ready"] and 0 <= ready["score"] <= 100
+    assert client.post(f"/api/backtests/{run['id']}/cancel", json={}).status_code == 409
+    assert client.post(f"/api/backtests/{run['id']}/delete", json={}).json()["ok"]
+    assert client.get(f"/api/backtests/{run['id']}").status_code == 404
+    assert client.get("/lab").status_code == 200
+
+
+def test_lab_rejects_a_second_run_and_cancels(web):
+    client, _, _ = web
+    login(client)
+    first = client.post("/api/backtests", json={"symbol": "XAUUSD", "source": "synthetic", "start": "2024-02-05",
+                                                "end": "2024-02-09"}).json()
+    second = client.post("/api/backtests", json={"symbol": "XAUUSD", "source": "synthetic", "start": "2024-02-05",
+                                                 "end": "2024-02-06"})
+    assert second.status_code == 409 and "still running" in second.json()["error"]
+    assert client.post(f"/api/backtests/{first['id']}/delete", json={}).status_code == 409
+    assert client.post(f"/api/backtests/{first['id']}/cancel", json={}).json()["ok"]
+    assert wait_for_run(client, first["id"])["status"] == "CANCELLED"
+
+
+def test_lab_csv_upload(web):
+    client, _, _ = web
+    login(client)
+    rows = "\n".join(f"2024-03-04 {h:02d}:{m:02d}:00,2000,2001,1999,2000.5,10" for h in range(10) for m in range(0, 60, 5))
+    ok = client.post("/api/history/upload", json={"filename": "XAUUSD_M5.csv", "content": "time,open,high,low,close,volume\n" + rows})
+    assert ok.status_code == 200 and ok.json()["file"]["bars"] == 120
+    names = [f["name"] for f in client.get("/api/backtests/sources").json()["csv"]]
+    assert names == ["XAUUSD_M5.csv"]
+    bad = client.post("/api/history/upload", json={"filename": "junk.csv", "content": "hello,world\n1,2\n"})
+    assert bad.status_code == 422 and "missing column" in bad.json()["error"]
+    traversal = client.post("/api/history/upload", json={"filename": "../../evil.csv", "content": "time,open,high,low,close,volume\n" + rows})
+    assert traversal.status_code == 200 and traversal.json()["file"]["name"] == "evil.csv"

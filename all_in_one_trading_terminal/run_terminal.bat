@@ -7,14 +7,15 @@ rem ===========================================================================
 rem  One-click launcher
 rem    run_terminal.bat                   -> web terminal  http://127.0.0.1:8800
 rem    run_terminal.bat --start           -> web terminal + enable trading now
-rem    run_terminal.bat classic           -> classic Streamlit dashboard (:8501)
 rem    run_terminal.bat headless          -> trading engine only (VPS mode)
 rem    run_terminal.bat headless --start  -> headless + enable trading now
+rem    run_terminal.bat demo              -> simulated market, no MT5 / money  :8810
+rem    run_terminal.bat backtest --symbol XAUUSD --source mt5 --start 2024-01-01 --end 2024-06-30
 rem  First run: creates .venv, installs requirements, creates .env from template.
 rem  Later runs: reinstalls only when requirements.txt changes.
+rem  The terminal restarts itself after a crash (TERMINAL_MAX_RESTARTS, default 20).
 rem ===========================================================================
 
-set "CLASSIC_PORT=8501"
 set "PY="
 where py >nul 2>nul && set "PY=py -3"
 if not defined PY (
@@ -65,20 +66,56 @@ if not exist ".env" (
     echo [SETUP] Created .env from .env.example - edit it with your MT5 and Telegram details.
 )
 
-if /i "%~1"=="headless" (
+
+set "MODE=web"
+if /i "%~1"=="headless" set "MODE=headless"
+if /i "%~1"=="demo" set "MODE=demo"
+if /i "%~1"=="backtest" set "MODE=backtest"
+set "ARGS="
+if "%MODE%"=="web" goto :args_done
+:collect
+shift
+if "%~1"=="" goto :args_done
+set ARGS=%ARGS% %1
+goto :collect
+:args_done
+if "%MODE%"=="web" set ARGS=%*
+
+if "%MODE%"=="backtest" (
+    "%VPY%" backtest.py %ARGS%
+    goto :finish
+)
+
+if not defined TERMINAL_MAX_RESTARTS set "TERMINAL_MAX_RESTARTS=20"
+set /a RESTARTS=0
+:run
+if "%MODE%"=="headless" (
     echo [START] Headless trading worker - press Ctrl+C to stop ...
-    "%VPY%" background_worker.py %2 %3
+    "%VPY%" background_worker.py %ARGS%
+) else if "%MODE%"=="demo" (
+    echo [START] DEMO terminal on a simulated market - press Ctrl+C to stop ...
+    "%VPY%" demo.py %ARGS%
+) else (
+    echo [START] Web terminal - the browser opens automatically. Press Ctrl+C in this window to stop.
+    "%VPY%" server.py %ARGS%
+)
+set "CODE=%ERRORLEVEL%"
+if "%CODE%"=="0" goto :done
+if "%CODE%"=="2" goto :finish
+if "%CODE%"=="-1073741510" goto :done
+set /a RESTARTS+=1
+if %RESTARTS% GEQ %TERMINAL_MAX_RESTARTS% (
+    echo [ERROR] Stopped after %RESTARTS% crashes in a row. Details: logs\terminal.log
     goto :finish
 )
+echo.
+echo [WARN] The terminal stopped unexpectedly ^(exit code %CODE%^). Restart %RESTARTS%/%TERMINAL_MAX_RESTARTS% in 15 seconds - press Ctrl+C to cancel.
+timeout /t 15 /nobreak >nul
+goto :run
 
-if /i "%~1"=="classic" (
-    echo [START] Classic dashboard on http://localhost:%CLASSIC_PORT%  - press Ctrl+C to stop.
-    "%VPY%" -m streamlit run app.py --server.port %CLASSIC_PORT% --server.headless false --browser.gatherUsageStats false
-    goto :finish
-)
-
-echo [START] Web terminal - the browser opens automatically. Press Ctrl+C in this window to stop.
-"%VPY%" server.py %*
+:done
+endlocal
+exit /b 0
 
 :finish
 if errorlevel 1 (

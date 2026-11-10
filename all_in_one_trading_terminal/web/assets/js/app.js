@@ -12,6 +12,7 @@ export const PAGES = [
   { id: "trade", path: "/trade", label: "Trade Terminal", icon: "candles", group: "Trading", sub: "Live chart, order ticket and positions", load: () => import("./pages/trade.js") },
   { id: "signals", path: "/signals", label: "Signals", icon: "signal", group: "Trading", sub: "SMC / ICT setups detected by the engine", load: () => import("./pages/signals.js") },
   { id: "analytics", path: "/analytics", label: "Analytics", icon: "analytics", group: "Insights", sub: "Performance, drawdown and trade journal", load: () => import("./pages/analytics.js") },
+  { id: "lab", path: "/lab", label: "Strategy Lab", icon: "growth", group: "Insights", sub: "Backtests, Monte Carlo and go-live readiness", load: () => import("./pages/lab.js") },
   { id: "calendar", path: "/calendar", label: "Economic Calendar", icon: "calendar", group: "Insights", sub: "Forex Factory events and news kill-switch", load: () => import("./pages/calendar.js") },
   { id: "tools", path: "/tools", label: "Trading Tools", icon: "tools", group: "Insights", sub: "Calculators and market intelligence", load: () => import("./pages/tools.js") },
   { id: "telegram", path: "/telegram", label: "Telegram", icon: "send", group: "System", sub: "VIP channel broadcaster", load: () => import("./pages/telegram.js") },
@@ -139,7 +140,8 @@ function renderThemeButton() {
 }
 
 // ------------------------------------------------------------ live updates --
-const BOT_TONES = { RUNNING: "dot-up", PAUSED: "dot-warn", "NEWS LOCKED": "dot-warn", HALTED: "dot-down", DISCONNECTED: "dot-down", STARTING: "dot-info" };
+const BOT_TONES = { RUNNING: "dot-up", PAUSED: "dot-warn", "NEWS LOCKED": "dot-warn", HALTED: "dot-down", DISCONNECTED: "dot-down", STARTING: "dot-info", "LIVE LOCKED": "dot-down" };
+const ACCOUNT_BADGES = { PAPER: ["PAPER", "brand"], DEMO: ["MT5 DEMO", "info"], CONTEST: ["MT5 CONTEST", "info"], REAL: ["REAL MONEY", "down"], UNKNOWN: ["MT5", "warn"] };
 
 function renderSnapshot(s) {
   if (s.account?.currency) setCurrency(s.account.currency);
@@ -148,6 +150,11 @@ function renderSnapshot(s) {
   els.miniBot.firstChild.className = els.botDot.className;
   els.miniBot.title = `Bot ${status} — ${s.status_reason || ""}`;
   setText(els.botState, status.charAt(0) + status.slice(1).toLowerCase());
+  const [modeLabel, modeTone] = ACCOUNT_BADGES[s.account?.trade_mode] || [s.mode || "—", s.mode === "MT5" ? "warn" : "brand"];
+  if (els.modeBadge.textContent !== modeLabel) {
+    els.modeBadge.textContent = modeLabel;
+    els.modeBadge.className = `badge badge-${modeTone} sm`;
+  }
   setText(els.botReason, s.status_reason || "");
   const enabled = Boolean(s.runtime?.bot_enabled);
   if (els.botToggle.dataset.enabled !== String(enabled)) {
@@ -186,8 +193,10 @@ function renderSnapshot(s) {
 let bannerSig = "";
 function renderBanners(s) {
   const items = [];
+  if (store.bootstrap?.demo) items.push({ tone: "info", icon: "info", title: "Demo mode.", text: "Simulated market and paper money — prices, trades and P&L are not real." });
   if (store.connection === "offline") items.push({ tone: "warning", icon: "wifiOff", title: "Live connection lost.", text: "Showing the last known data — reconnecting automatically." });
   if (s && s.broker_connected === false) items.push({ tone: "danger", icon: "alert", title: "Broker disconnected.", text: s.broker_error || "Reconnecting automatically…" });
+  if (s?.live_lock) items.push({ tone: "danger", icon: "lock", title: "Live trading locked.", text: s.live_lock });
   if (s?.drawdown?.halted) items.push({ tone: "danger", icon: "shield", title: "Daily loss limit reached.", text: s.drawdown.halt_reason || "New trades are blocked until the next trading day." });
   const locks = Object.entries(s?.news_locks || {}).filter(([, l]) => l.active);
   if (locks.length) items.push({ tone: "warning", icon: "lock", title: "News kill-switch active:", text: locks.map(([sym, l]) => `${sym} — ${l.label || l.event || "high-impact news"}`).join(" · "), link: "/calendar" });

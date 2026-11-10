@@ -2,7 +2,7 @@
 telegram_broadcaster.py — Asynchronous, fault-tolerant Telegram Bot API broadcaster.
 
 * A dedicated thread runs an asyncio event loop; every other thread (trading
-  loops, Streamlit UI) enqueues messages thread-safely and never blocks.
+  loops, web API) enqueues messages thread-safely and never blocks.
 * One worker task per chat keeps per-chat ordering and enforces Telegram's
   limits: ~1 msg/s per private chat, ~20 msg/min per channel/group and
   ~30 msg/s globally.  HTTP 429 ``retry_after`` is honoured exactly.

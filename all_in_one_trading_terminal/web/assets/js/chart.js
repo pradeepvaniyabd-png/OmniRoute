@@ -133,6 +133,13 @@ class BoxPrimitive {
 }
 
 // --------------------------------------------------------------- price chart --
+// Annotation budget per detail level (the chart gets unreadable when every label is drawn).
+export const DETAIL_LIMITS = {
+  clean: { markers: 0, fvg: 0, ob: 0, sessions: false },
+  standard: { markers: 8, fvg: 2, ob: 2, sessions: true },
+  full: { markers: Infinity, fvg: 4, ob: 3, sessions: true },
+};
+
 export class PriceChart {
   constructor(container, { onCrosshair = null, onClick = null } = {}) {
     if (!chartsAvailable()) throw new Error("Chart library failed to load");
@@ -151,6 +158,7 @@ export class PriceChart {
     this.lastBar = null;
     this.digits = 5;
     this.overlays = { ema: true, volume: true, fvg: true, ob: true, sessions: true, signals: true, levels: true, markers: true };
+    this.detail = "standard"; // clean | standard | full — how many SMC annotations to draw
     this.firstLoad = true;
     this.key = null;
     if (onCrosshair) this.chart.subscribeCrosshairMove((param) => onCrosshair(this.legendAt(param)));
@@ -179,6 +187,11 @@ export class PriceChart {
 
   setOverlays(overlays) {
     this.overlays = { ...this.overlays, ...overlays };
+    if (this.payload) this.render(this.payload, { keepView: true });
+  }
+
+  setDetail(level) {
+    this.detail = DETAIL_LIMITS[level] ? level : "standard";
     if (this.payload) this.render(this.payload, { keepView: true });
   }
 
@@ -219,9 +232,12 @@ export class PriceChart {
     if (!this.overlays.markers && !this.overlays.signals) { this.candles.setMarkers([]); return; }
     const isSignal = (m) => m.text?.startsWith("BUY") || m.text?.startsWith("SELL");
     const tradeable = (m) => /^(BUY|SELL) (A\+|A|B)\b/.test(m.text || "");
-    const markers = (payload.markers || [])
-      .filter((m) => (isSignal(m) ? this.overlays.signals && tradeable(m) : this.overlays.markers))
-      .map((m) => ({ ...m, time: shift(m.time), size: m.text?.startsWith("BUY") || m.text?.startsWith("SELL") ? 1.4 : 0.8 }))
+    const limits = DETAIL_LIMITS[this.detail] || DETAIL_LIMITS.standard;
+    const all = (payload.markers || []).map((m) => ({ ...m, time: shift(m.time) })).sort((a, b) => a.time - b.time);
+    const structure = this.overlays.markers ? all.filter((m) => !isSignal(m)).slice(-limits.markers) : [];
+    const signals = this.overlays.signals ? all.filter((m) => isSignal(m) && tradeable(m)) : [];
+    const markers = [...structure, ...signals]
+      .map((m) => ({ ...m, size: isSignal(m) ? 1.4 : 0.8 }))
       .sort((a, b) => a.time - b.time);
     this.candles.setMarkers(markers);
   }
@@ -231,7 +247,8 @@ export class PriceChart {
     const boxes = [];
     const times = candles.map((x) => x.time);
     const barSeconds = times.length > 1 ? Math.max(60, Math.round((times[times.length - 1] - times[Math.max(0, times.length - 20)]) / Math.min(19, times.length - 1))) : 300;
-    if (this.overlays.sessions) {
+    const limits = DETAIL_LIMITS[this.detail] || DETAIL_LIMITS.standard;
+    if (this.overlays.sessions && limits.sessions) {
       const palette = { ASIA: c.warn, ASIAN: c.warn, TOKYO: c.warn, LONDON: c.brand, LDN: c.brand, NY: c.violet, "NEW YORK": c.violet, NEWYORK: c.violet };
       for (const s of payload.sessions || []) {
         const color = palette[String(s.name).toUpperCase()] || c.info;
@@ -240,7 +257,7 @@ export class PriceChart {
       }
     }
     const fresh = (payload.zones || []).filter((z) => !z.mitigated).sort((a, b) => b.from - a.from);
-    const zones = [...fresh.filter((z) => z.kind === "FVG").slice(0, 4), ...fresh.filter((z) => z.kind !== "FVG").slice(0, 3)];
+    const zones = [...fresh.filter((z) => z.kind === "FVG").slice(0, limits.fvg), ...fresh.filter((z) => z.kind !== "FVG").slice(0, limits.ob)];
     for (const z of zones) {
       const isFvg = z.kind === "FVG";
       if ((isFvg && !this.overlays.fvg) || (!isFvg && !this.overlays.ob)) continue;

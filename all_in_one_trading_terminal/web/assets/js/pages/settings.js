@@ -111,6 +111,7 @@ export async function mount(root, { scope }) {
   const about = card({ title: "About", iconName: "info", body: h("div", null,
     kv("Version", `Quant Super-Terminal ${boot.version || ""}`), kv("Broker mode", boot.mode === "MT5" ? badge("LIVE MT5", "down", { sm: true }) : badge("PAPER", "brand", { sm: true })),
     kv("Login", boot.auth_enabled ? "Password protected" : "Local access (no password)"),
+    kv("Real-money auto-trading", boot.broker_mode !== "mt5" ? "Not applicable (paper)" : boot.allow_live_trading ? badge("ALLOWED", "down", { sm: true }) : badge("LOCKED", "up", { sm: true })),
     kv("Charts", h("a", { href: "https://www.tradingview.com/", target: "_blank", rel: "noopener noreferrer" }, "TradingView Lightweight Charts™")),
     kv("Fonts", "Inter, JetBrains Mono (SIL OFL)")) });
 

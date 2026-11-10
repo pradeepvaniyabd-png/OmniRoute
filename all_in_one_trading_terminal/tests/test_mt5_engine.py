@@ -6,8 +6,11 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
+import mt5_broker
+from paper_broker import PaperBroker
 import mt5_execution_engine as mee
 from config import load_settings
 
@@ -37,6 +40,7 @@ class FakeMT5:
         self.send_script: list[int] = []
         self.terminal_alive = True
         self.initialize_calls = 0
+        self.trade_mode = 0  # ACCOUNT_TRADE_MODE_DEMO
 
     # session ---------------------------------------------------------------
     def initialize(self, *args, **kwargs):
@@ -57,7 +61,8 @@ class FakeMT5:
         return SimpleNamespace(login=123, server="Demo-Server", name="Tester", currency="USD",
                                balance=10_000.0, equity=10_000.0, profit=0.0, margin=0.0,
                                margin_free=10_000.0, margin_level=0.0, leverage=100,
-                               trade_allowed=True, trade_expert=True, company="FakeBroker")
+                               trade_allowed=True, trade_expert=True, company="FakeBroker",
+                               trade_mode=self.trade_mode)
 
     def terminal_info(self):
         if not self.terminal_alive:
@@ -93,6 +98,11 @@ class FakeMT5:
         rates["time"] = [base, base + 300, base + 600]
         rates["open"], rates["high"] = [1, 2, 3], [2, 3, 4]
         rates["low"], rates["close"], rates["tick_volume"] = [0.5, 1.5, 2.5], [1.5, 2.5, 3.5], [10, 20, 30]
+        return rates
+
+    def copy_rates_range(self, symbol, timeframe, date_from, date_to):
+        self.range_request = (symbol, timeframe, date_from, date_to)
+        rates = self.copy_rates_from_pos(symbol, timeframe, 0, 3)
         return rates
 
     # trading ---------------------------------------------------------------
@@ -148,8 +158,8 @@ class FakeMT5:
 @pytest.fixture
 def fake(monkeypatch):
     stub = FakeMT5()
-    monkeypatch.setattr(mee, "mt5", stub)
-    monkeypatch.setattr(mee, "MT5_AVAILABLE", True)
+    monkeypatch.setattr(mt5_broker, "mt5", stub)
+    monkeypatch.setattr(mt5_broker, "MT5_AVAILABLE", True)
     return stub
 
 
@@ -163,7 +173,7 @@ def broker(fake, base_env, db):
 
 
 def test_unavailable_package_raises_clear_error(monkeypatch, base_env, db):
-    monkeypatch.setattr(mee, "MT5_AVAILABLE", False)
+    monkeypatch.setattr(mt5_broker, "MT5_AVAILABLE", False)
     with pytest.raises(mee.BrokerUnavailableError, match="BROKER_MODE=paper"):
         mee.MT5Broker(load_settings({**base_env, "BROKER_MODE": "mt5"}), db)
 
@@ -237,3 +247,38 @@ def test_server_offset_auto_detection_uses_live_ticks(fake, base_env, db):
 
 def test_loss_per_lot_uses_broker_calculation(broker):
     assert broker.calc_loss_per_lot("XAUUSDm", "BUY", 2000.0, 1990.0) == pytest.approx(1000.0)
+
+
+def test_account_trade_mode_is_reported(broker, fake):
+    assert broker.get_account().trade_mode == "DEMO"
+    fake.trade_mode = 2
+    assert broker.get_account().trade_mode == "REAL"
+
+
+def test_paper_broker_trades_on_mt5_prices(fake, base_env, db):
+    settings = load_settings({**base_env, "BROKER_MODE": "paper", "PAPER_DATA_SOURCES": "XAUUSD=mt5:XAUUSD",
+                              "MT5_SERVER_UTC_OFFSET": "2", "DXY_FILTER": "false"})
+    paper = PaperBroker(settings, db)
+    assert paper.connect()
+    tick = paper.get_tick("XAUUSD")
+    assert (tick.bid, tick.ask) == (2000.0, 2000.2)
+    rates = paper.get_rates("XAUUSD", "M5", 10)
+    assert len(rates) == 3 and rates.index[0] == pd.Timestamp(1_762_300_800, unit="s", tz="UTC")
+    assert paper.get_account().trade_mode == "PAPER"
+    fill = paper.place_market_order("XAUUSD", "BUY", 0.1, sl=1990.0, tp=2020.0)
+    assert fill.success and fill.price == pytest.approx(2000.2)
+    assert fake.requests == []  # paper orders never reach the real terminal
+
+
+def test_history_range_shifts_the_window_to_server_time(broker, fake):
+    from datetime import datetime, timezone
+
+    utc = timezone.utc
+    start, end = datetime(2025, 11, 5, tzinfo=utc), datetime(2025, 11, 6, tzinfo=utc)
+    frame = broker.get_rates_range("XAUUSDm", "M5", start, end)
+    _, timeframe, frm, to = fake.range_request
+    assert timeframe == fake.TIMEFRAME_M5
+    assert frm.replace(tzinfo=None) == datetime(2025, 11, 5, 2, 0) and to.replace(tzinfo=None) == datetime(2025, 11, 6, 2, 0)
+    assert str(frame.index[0]) == "2025-11-05 00:00:00+00:00" and len(frame) == 3  # bars come back in UTC
+    with pytest.raises(ValueError):
+        broker.get_rates_range("XAUUSDm", "W1", start, end)

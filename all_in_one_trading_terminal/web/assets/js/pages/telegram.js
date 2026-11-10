@@ -22,7 +22,7 @@ export async function mount(root, { scope }) {
   const saveBtn = h("button", { class: "btn btn-primary", onClick: save }, icon("check", 15), "Save credentials");
   const testBtn = h("button", { class: "btn", onClick: testConnection }, icon("wifi", 15), "Test connection");
   const testResult = h("div");
-  const credsCard = card({ title: "Bot connection", iconName: "key", sub: "Credentials are held in memory for this run — put them in .env to persist",
+  const credsCard = card({ title: "Bot connection", iconName: "key", sub: "Saved in the terminal database and reloaded on restart (.env values are the fallback)",
     body: h("div", { class: "stack", style: { gap: "12px" } }, credsInfo, field("Bot token (from @BotFather)", h("div", { class: "row" }, h("div", { class: "grow" }, token), showToken)),
       h("div", { class: "fields" }, field("VIP channel", channel, { hint: "Bot must be an admin of the channel" }), field("Admin chat", admin, { hint: "Private alerts: breaker, panic, errors" })),
       h("div", { class: "row-wrap" }, saveBtn, testBtn), testResult) });

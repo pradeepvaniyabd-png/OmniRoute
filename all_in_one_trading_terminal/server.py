@@ -5,8 +5,8 @@ server.py — Web terminal backend (FastAPI): REST API, WebSocket live feed and 
     python server.py --start          # also enable automated trading at boot
     python server.py --port 9000 --no-browser
 
-One TradingWorker runs per process and is file-locked per DATA_DIR, so do not run the Streamlit
-dashboard (app.py) or the headless worker against the same data directory at the same time.
+One TradingWorker runs per process and is file-locked per DATA_DIR, so do not run the headless
+worker against the same data directory at the same time.
 
 Security model
 --------------
@@ -30,38 +30,39 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import dataclasses
-import hashlib
 import hmac
 import json
 import logging
 import math
-import os
-import secrets
 import sys
 import threading
 import time
 import webbrowser
-from collections import deque
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
-from datetime import time as dtime
-from enum import Enum
-from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, WebSocket
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+)
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from analytics import build_report
 from background_worker import TradingWorker, WorkerLockError
+from backtest_service import BacktestBusy, BacktestService
 from chart_data import build_chart_payload
 from config import (
     BASE_DIR,
@@ -76,6 +77,33 @@ from config import (
     setup_logging,
 )
 from database import Database
+from history import HistoryError
+from web_models import (
+    BacktestBody,
+    ConfirmBody,
+    EmptyBody,
+    HistoryUploadBody,
+    LoginBody,
+    ModeBody,
+    ModifyBody,
+    ResetBody,
+    RiskBody,
+    StrategiesBody,
+    TelegramBody,
+    ToggleBody,
+    TradeBody,
+)
+from web_support import (  # noqa: F401 - re-exported for tests and tooling
+    LoginThrottle,
+    SafeJSONResponse,
+    SessionSigner,
+    dumps,
+    load_session_secret,
+    origin_allowed,
+    reply,
+    result_reply,
+    to_jsonable,
+)
 
 log = logging.getLogger("web")
 
@@ -84,7 +112,7 @@ APP_VERSION = "2.0.0"
 UTC = timezone.utc
 WEB_DIR = BASE_DIR / "web"
 SESSION_COOKIE = "qst_session"
-PAGES = ("dashboard", "trade", "signals", "analytics", "calendar", "tools", "telegram", "settings", "logs")
+PAGES = ("dashboard", "trade", "signals", "analytics", "lab", "calendar", "tools", "telegram", "settings", "logs")
 CHART_TIMEFRAMES = tuple(tf for tf in ("M1", "M5", "M15", "M30", "H1", "H4", "D1") if tf in TIMEFRAME_MINUTES)
 STRATEGIES = {
     "sweep_mss_fvg": ("Liquidity Sweep → MSS → FVG",
@@ -101,163 +129,6 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 
 
 # --------------------------------------------------------------------------- #
-# JSON helpers
-# --------------------------------------------------------------------------- #
-def to_jsonable(value: Any) -> Any:
-    """Recursively convert to strict-JSON types (NaN/inf → null, datetimes → ISO strings)."""
-    if value is None or isinstance(value, (str, bool)):
-        return value
-    if isinstance(value, int):
-        return int(value)
-    if isinstance(value, float):
-        return float(value) if math.isfinite(value) else None
-    if isinstance(value, Mapping):
-        return {str(key): to_jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset, deque)):
-        return [to_jsonable(item) for item in value]
-    if isinstance(value, (datetime, date, dtime)):
-        return value.isoformat()
-    if isinstance(value, timedelta):
-        return value.total_seconds()
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return to_jsonable(dataclasses.asdict(value))
-    if isinstance(value, Enum):
-        return to_jsonable(value.value)
-    if isinstance(value, Path):
-        return str(value)
-    item = getattr(value, "item", None)  # numpy scalars
-    if callable(item):
-        with suppress(Exception):
-            return to_jsonable(item())
-    tolist = getattr(value, "tolist", None)  # numpy arrays
-    if callable(tolist):
-        with suppress(Exception):
-            return to_jsonable(tolist())
-    return str(value)
-
-
-def dumps(value: Any) -> str:
-    return json.dumps(to_jsonable(value), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-
-
-class SafeJSONResponse(JSONResponse):
-    def render(self, content: Any) -> bytes:
-        return dumps(content).encode("utf-8")
-
-
-def reply(data: Any, status: int = 200) -> SafeJSONResponse:
-    return SafeJSONResponse(data, status_code=status)
-
-
-def result_reply(result: Any) -> SafeJSONResponse:
-    """Worker actions return {"ok": bool, "error": str|None, ...}; failures map to HTTP 400."""
-    data = to_jsonable(result)
-    if not isinstance(data, dict):
-        data = {"ok": bool(data)}
-    data.setdefault("ok", True)
-    return reply(data, 200 if data.get("ok") else 400)
-
-
-# --------------------------------------------------------------------------- #
-# Sessions
-# --------------------------------------------------------------------------- #
-class SessionSigner:
-    """Stateless HMAC-SHA256 session tokens: ``<expiry>.<nonce>.<signature>``."""
-
-    def __init__(self, secret: bytes, password: str, max_age_seconds: float):
-        # Binding the key to the password invalidates every session when the password changes.
-        self._key = hashlib.sha256(secret + b"\x00" + password.encode("utf-8")).digest()
-        self.max_age = float(max_age_seconds)
-        self._revoked: dict[str, float] = {}
-        self._lock = threading.Lock()
-
-    def _sign(self, payload: str) -> str:
-        return hmac.new(self._key, payload.encode("ascii"), hashlib.sha256).hexdigest()
-
-    def issue(self) -> str:
-        payload = f"{int(time.time() + self.max_age)}.{secrets.token_urlsafe(16)}"
-        return f"{payload}.{self._sign(payload)}"
-
-    def verify(self, token: str | None) -> bool:
-        if not token or len(token) > 256:
-            return False
-        parts = token.split(".")
-        if len(parts) != 3:
-            return False
-        expires, nonce, signature = parts
-        try:
-            expected = self._sign(f"{expires}.{nonce}")
-            expiry = int(expires)
-        except (ValueError, UnicodeEncodeError):
-            return False
-        if not hmac.compare_digest(signature, expected) or expiry <= time.time():
-            return False
-        with self._lock:
-            return nonce not in self._revoked
-
-    def revoke(self, token: str | None) -> None:
-        if not token or not self.verify(token):
-            return
-        expires, nonce, _ = token.split(".")
-        now = time.time()
-        with self._lock:
-            self._revoked = {n: exp for n, exp in self._revoked.items() if exp > now}
-            self._revoked[nonce] = float(expires)
-
-
-class LoginThrottle:
-    """Per-client lockout after repeated wrong passwords."""
-
-    def __init__(self, max_failures: int = 5, window_seconds: float = 300.0, lockout_seconds: float = 300.0):
-        self.max_failures = max_failures
-        self.window = window_seconds
-        self.lockout = lockout_seconds
-        self._failures: dict[str, deque[float]] = {}
-        self._locked_until: dict[str, float] = {}
-        self._lock = threading.Lock()
-
-    def retry_after(self, client: str) -> float:
-        with self._lock:
-            return max(0.0, self._locked_until.get(client, 0.0) - time.monotonic())
-
-    def failure(self, client: str) -> None:
-        now = time.monotonic()
-        with self._lock:
-            history = self._failures.setdefault(client, deque())
-            history.append(now)
-            while history and now - history[0] > self.window:
-                history.popleft()
-            if len(history) >= self.max_failures:
-                self._locked_until[client] = now + self.lockout
-                history.clear()
-
-    def success(self, client: str) -> None:
-        with self._lock:
-            self._failures.pop(client, None)
-            self._locked_until.pop(client, None)
-
-
-def load_session_secret(settings: Settings) -> bytes:
-    """WEB_SESSION_SECRET, else a random key persisted in DATA_DIR (0600) so restarts keep sessions."""
-    if settings.web.session_secret:
-        return settings.web.session_secret.encode("utf-8")
-    path = Path(settings.app.data_dir) / "web_session.key"
-    with suppress(OSError):
-        existing = path.read_text(encoding="ascii").strip()
-        if len(existing) >= 32:
-            return existing.encode("ascii")
-    secret = secrets.token_hex(32)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="ascii") as handle:
-            handle.write(secret)
-    except OSError as exc:
-        log.warning("Could not persist the web session key (%s) — sessions end on restart", exc)
-    return secret.encode("ascii")
-
-
-# --------------------------------------------------------------------------- #
 # Application context
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -270,6 +141,7 @@ class Context:
     owns_worker: bool = False
     start_worker: bool = False
     start_bot: bool = False
+    lab: BacktestService | None = None
 
 
 def ctx_of(request: Request) -> Context:
@@ -278,21 +150,6 @@ def ctx_of(request: Request) -> Context:
 
 def client_id(request: Request) -> str:
     return request.client.host if request.client else "unknown"
-
-
-def origin_allowed(headers: Mapping[str, str]) -> bool:
-    """Same-origin check: the Origin header (when a browser sends one) must match the Host."""
-    origin = headers.get("origin")
-    if not origin:
-        return True
-    if origin == "null":
-        return False
-    host = (headers.get("x-forwarded-host") or headers.get("host") or "").split(",")[0].strip().lower()
-    try:
-        netloc = urlsplit(origin).netloc.lower()
-    except ValueError:
-        return False
-    return bool(netloc) and netloc == host
 
 
 def session_valid(ctx: Context, token: str | None) -> bool:
@@ -326,89 +183,6 @@ def require_timeframe(raw: str | None, default: str) -> str:
     if timeframe not in TIMEFRAME_MINUTES:
         raise HTTPException(422, f"unsupported timeframe {timeframe} ({', '.join(CHART_TIMEFRAMES)})")
     return timeframe
-
-
-# --------------------------------------------------------------------------- #
-# Request bodies
-# --------------------------------------------------------------------------- #
-class Body(BaseModel):
-    model_config = {"extra": "forbid", "str_strip_whitespace": True}
-
-
-class LoginBody(Body):
-    password: str = Field(min_length=1, max_length=256)
-
-
-class EmptyBody(Body):
-    pass
-
-
-class TradeBody(Body):
-    symbol: str = Field(min_length=2, max_length=24)
-    direction: Literal["BUY", "SELL"]
-    order_kind: Literal["MARKET", "LIMIT", "STOP"] = "MARKET"
-    entry_price: float | None = Field(None, gt=0)
-    risk_percent: float = Field(gt=0, le=10)
-    sl_mode: Literal["atr", "pips", "structure"] = "atr"
-    sl_value: float = Field(1.5, ge=0, le=1_000_000)
-    tp1_rr: float | None = Field(None, gt=0, le=50)
-    tp2_rr: float | None = Field(None, gt=0, le=100)
-    override_news: bool = False
-
-    @field_validator("direction", "order_kind", mode="before")
-    @classmethod
-    def _upper(cls, value: Any) -> Any:
-        return value.upper() if isinstance(value, str) else value
-
-    @field_validator("sl_mode", mode="before")
-    @classmethod
-    def _lower(cls, value: Any) -> Any:
-        return value.lower() if isinstance(value, str) else value
-
-
-class ModifyBody(Body):
-    sl: float | None = Field(None, gt=0)
-    tp: float | None = Field(None, gt=0)
-
-
-class RiskBody(Body):
-    risk_percent: float = Field(gt=0, le=10)
-
-
-class ModeBody(Body):
-    mode: Literal[EXECUTION_MODES]  # type: ignore[valid-type]
-
-
-class ToggleBody(Body):
-    enabled: bool
-
-
-class StrategiesBody(Body):
-    strategies: list[str] = Field(min_length=1, max_length=len(STRATEGY_CODES))
-
-    @field_validator("strategies")
-    @classmethod
-    def _known(cls, value: list[str]) -> list[str]:
-        unknown = sorted(set(value) - set(STRATEGY_CODES))
-        if unknown:
-            raise ValueError(f"unknown strategies: {', '.join(unknown)}")
-        return list(dict.fromkeys(value))
-
-
-class TelegramBody(Body):
-    token: str | None = Field(None, max_length=200)
-    channel: str | None = Field(None, max_length=128)
-    admin: str | None = Field(None, max_length=128)
-
-
-class ConfirmBody(Body):
-    confirm: Literal[True]
-
-
-class ResetBody(Body):
-    confirm: Literal[True]
-    balance: float | None = Field(None, gt=0, le=1_000_000_000)
-    clear_history: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -527,6 +301,8 @@ def build_bootstrap(ctx: Context) -> dict[str, Any]:
                   "refresh_seconds": s.app.chart_refresh_seconds, "ema_period": s.strategy.ema_period},
         "news_window_min": [s.news.blackout_before_min, s.news.blackout_after_min],
         "auth_enabled": s.web.auth_enabled,
+        "allow_live_trading": s.mt5.allow_live_trading,
+        "demo": s.app.demo_mode,
         "paper": ({"starting_balance": s.paper.starting_balance, "leverage": s.paper.leverage,
                    "currency": s.paper.account_currency} if s.broker_mode == "paper" else None),
     }
@@ -550,6 +326,15 @@ def create_app(settings: Settings | None = None, *, worker: TradingWorker | None
                                        settings.web.session_hours * 3600.0),
                   owns_worker=bool(owns_worker), start_worker=start_worker, start_bot=start_bot)
 
+    def runtime_info() -> dict[str, Any]:
+        runtime = worker.runtime
+        return {"risk_percent": runtime.risk_percent, "news_auto_pause": runtime.news_auto_pause,
+                "telegram_configured": bool(worker.telegram.stats_snapshot().get("configured")),
+                "mode": worker.mode}
+
+    ctx.lab = BacktestService(settings, db, history_broker=worker.history_broker, runtime_info=runtime_info)
+    lab = ctx.lab
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if ctx.start_worker and not getattr(ctx.worker, "_started", False):
@@ -561,6 +346,7 @@ def create_app(settings: Settings | None = None, *, worker: TradingWorker | None
         try:
             yield
         finally:
+            await asyncio.to_thread(lab.shutdown)
             if ctx.owns_worker:
                 await asyncio.to_thread(ctx.worker.stop)
                 with suppress(Exception):
@@ -815,6 +601,58 @@ def create_app(settings: Settings | None = None, *, worker: TradingWorker | None
     def paper_reset(body: ResetBody) -> SafeJSONResponse:
         return result_reply(ctx.worker.reset_paper_account(body.balance, body.clear_history))
 
+    # ------------------------------------------------------ strategy lab --
+    @api.get("/backtests")
+    def backtests(limit: int = Query(40, ge=1, le=200), symbol: str | None = None) -> SafeJSONResponse:
+        return reply(lab.list(limit, symbol))
+
+    @api.post("/backtests")
+    def backtest_start(body: BacktestBody) -> SafeJSONResponse:
+        try:
+            return reply({"ok": True, **lab.start(body.params())})
+        except ConfigError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except BacktestBusy as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @api.get("/backtests/sources")
+    def backtest_sources(symbol: str | None = Query(None, max_length=24)) -> SafeJSONResponse:
+        return reply(lab.sources(symbol))
+
+    @api.get("/backtests/{run_id}")
+    def backtest_get(run_id: int = PathParam(ge=1)) -> SafeJSONResponse:
+        row = lab.get(run_id)
+        if row is None:
+            raise HTTPException(404, f"backtest #{run_id} not found")
+        return reply(row)
+
+    @api.post("/backtests/{run_id}/cancel")
+    def backtest_cancel(_body: EmptyBody, run_id: int = PathParam(ge=1)) -> SafeJSONResponse:
+        if not lab.cancel(run_id):
+            raise HTTPException(409, f"backtest #{run_id} is not running")
+        return reply({"ok": True, "message": "Cancelling — the run stops within a few seconds"})
+
+    @api.post("/backtests/{run_id}/delete")
+    def backtest_delete(_body: EmptyBody, run_id: int = PathParam(ge=1)) -> SafeJSONResponse:
+        try:
+            deleted = lab.delete(run_id)
+        except BacktestBusy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not deleted:
+            raise HTTPException(404, f"backtest #{run_id} not found")
+        return reply({"ok": True})
+
+    @api.post("/history/upload")
+    def history_upload(body: HistoryUploadBody) -> SafeJSONResponse:
+        try:
+            return reply({"ok": True, "file": lab.upload(body.filename, body.content, body.utc_offset_hours)})
+        except HistoryError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.get("/readiness")
+    def readiness() -> SafeJSONResponse:
+        return reply(lab.readiness())
+
     app.include_router(public)
     app.include_router(api)
 
@@ -976,26 +814,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
     setup_logging(settings)
+    db = Database(settings.app.db_path)
+    worker = TradingWorker(settings, db)
+    return run_server(settings, db, worker, start_bot=args.start, open_browser=not args.no_browser)
+
+
+def run_server(settings: Settings, db: Database, worker: TradingWorker, *, start_bot: bool = False,
+               open_browser: bool = True, label: str = "") -> int:
+    """Start ``worker`` (single-instance lock first), then serve the web app until Ctrl+C."""
     try:
         import uvicorn
     except ImportError:
         print("uvicorn is not installed — run: pip install -r requirements.txt", file=sys.stderr)
+        db.close()
         return 2
-    db = Database(settings.app.db_path)
-    worker = TradingWorker(settings, db)
     try:
         worker.start()  # fail fast (single-instance lock) before binding the port
     except WorkerLockError as exc:
         print(f"{exc}", file=sys.stderr)
         db.close()
         return 2
-    app = create_app(settings, worker=worker, db=db, owns_worker=True, start_worker=False, start_bot=args.start)
+    app = create_app(settings, worker=worker, db=db, owns_worker=True, start_worker=False, start_bot=start_bot)
     host = settings.web.host
     browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"http://{browse_host}:{settings.web.port}/"
-    if settings.web.open_browser and not args.no_browser:
+    if settings.web.open_browser and open_browser:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-    print(f"\n  {APP_NAME} {APP_VERSION} → {url}  (Ctrl+C to stop)\n", flush=True)
+    print(f"\n  {APP_NAME} {APP_VERSION}{label} → {url}  (Ctrl+C to stop)\n", flush=True)
     try:
         uvicorn.run(app, host=host, port=settings.web.port, log_config=None, access_log=False,
                     log_level=settings.app.log_level.lower(), ws="websockets", ws_max_size=65536,

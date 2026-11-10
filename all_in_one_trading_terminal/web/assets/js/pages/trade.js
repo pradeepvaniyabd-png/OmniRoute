@@ -211,6 +211,7 @@ export async function mount(root, { scope, params }) {
         },
       });
       chart.setOverlays(prefs.chart.overlays || {});
+      chart.setDetail(prefs.chart.detail || "standard");
       scope.add(() => chart?.destroy());
     } catch (err) {
       setText(msg, `Chart unavailable: ${err.message}`);
@@ -268,8 +269,13 @@ export async function mount(root, { scope, params }) {
         setPref("chart.overlays", { ...overlays });
         chart?.setOverlays({ [o.key]: v });
       } })));
+    const detail = segmented([{ value: "clean", label: "Clean" }, { value: "standard", label: "Standard" }, { value: "full", label: "Full" }],
+      store.prefs.chart.detail || "standard", (v) => { setPref("chart.detail", v); chart?.setDetail(v); }, { sm: true, block: true, label: "Chart detail" });
     popover(indicatorsBtn, h("div", { style: { minWidth: "270px", padding: "6px 0" } },
-      h("div", { class: "popover-head" }, h("span", { class: "popover-title" }, "Chart overlays"), h("span", { class: "tiny dim" }, "SMC / ICT")), rows), { align: "right" });
+      h("div", { class: "popover-head" }, h("span", { class: "popover-title" }, "Chart overlays"), h("span", { class: "tiny dim" }, "SMC / ICT")),
+      h("div", { style: { padding: "4px 14px 10px" } }, h("div", { class: "tiny dim upper mb-4" }, "Detail level"), detail,
+        h("div", { class: "tiny dim mt-4" }, "Clean: price, EMA & trades · Standard: latest structure · Full: everything")),
+      rows), { align: "right" });
   }
 
   function toggleFullscreen() {
@@ -457,7 +463,8 @@ export async function mount(root, { scope, params }) {
         .map(([k, v]) => h("div", { class: "preview-row" }, h("span", null, k), h("span", { class: "num" }, v))));
     const ok = await confirmDialog({
       title: `${buy ? "Buy" : "Sell"} ${symbol}?`,
-      message: store.snapshot?.mode === "MT5" ? "This sends a REAL order to your MetaTrader 5 account." : "This order goes to the paper account.",
+      message: store.snapshot?.account?.trade_mode === "REAL" ? "⚠ REAL MONEY: this sends a live order to your MetaTrader 5 account."
+        : store.snapshot?.mode === "MT5" ? "This sends an order to your MetaTrader 5 demo account." : "This order goes to the paper account.",
       details, confirmLabel: `${buy ? "Buy" : "Sell"} ${fmtLots(p.lots)} lots`, tone: "info", confirmVariant: buy ? "btn-buy" : "btn-sell",
     });
     if (!ok) return;

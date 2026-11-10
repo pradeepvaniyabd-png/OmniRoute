@@ -357,11 +357,12 @@ export function gradeBadge(grade) {
 }
 
 const STATUS_TONES = {
-  RUNNING: "up", PAUSED: "warn", HALTED: "down", DISCONNECTED: "down", "NEWS LOCKED": "warn", STARTING: "info",
+  RUNNING: "up", PAUSED: "warn", HALTED: "down", DISCONNECTED: "down", "NEWS LOCKED": "warn", STARTING: "info", "LIVE LOCKED": "down",
   OPEN: "brand", PENDING: "warn", CLOSED: "", CANCELLED: "", FILLED: "up",
   EXECUTED: "up", BROADCAST: "info", SIGNAL: "brand", NEW: "brand", SKIPPED: "warn", REJECTED: "down", EXPIRED: "",
   SENT: "up", FAILED: "down", QUEUED: "warn", RESERVED: "warn", DROPPED: "",
   TP: "up", SL: "down", MANUAL: "info", PANIC: "down", BREAKER: "down", STOP_OUT: "down", EXPERT: "", NEWS: "warn", RESET: "",
+  DONE: "up", BE: "info", TRAIL: "up", CIRCUIT_BREAKER: "down", END: "",
 };
 
 export function statusBadge(status, { sm = true } = {}) {

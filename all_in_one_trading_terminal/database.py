@@ -181,6 +181,24 @@ MIGRATIONS: list[str] = [
         updated_at  TEXT NOT NULL
     );
     """,
+    # v2 — Strategy Lab backtest runs
+    """
+    CREATE TABLE IF NOT EXISTS backtests (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at   TEXT NOT NULL,
+        finished_at  TEXT,
+        status       TEXT NOT NULL,
+        symbol       TEXT NOT NULL,
+        source       TEXT,
+        start_at     TEXT,
+        end_at       TEXT,
+        params       TEXT,
+        summary      TEXT,
+        result       TEXT,
+        error        TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_backtests_created ON backtests(created_at);
+    """,
 ]
 
 TRADE_COLUMNS = frozenset({
@@ -294,7 +312,7 @@ def compute_performance(pnls: Sequence[float], r_multiples: Sequence[float | Non
 # Database
 # --------------------------------------------------------------------------- #
 class Database:
-    """SQLite gateway shared by the worker threads and the Streamlit UI."""
+    """SQLite gateway shared by the worker threads and the web server."""
 
     SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -671,6 +689,69 @@ class Database:
                 placeholders = ", ".join("?" for _ in data)
                 self._conn.execute(f"INSERT INTO daily_stats ({columns}) VALUES ({placeholders})",
                                    tuple(data.values()))
+
+    # ----------------------------------------------------------- backtests --
+    def insert_backtest(self, symbol: str, source: str | None, start_at: datetime, end_at: datetime,
+                        params: Mapping[str, Any]) -> int:
+        cursor = self._execute(
+            "INSERT INTO backtests (created_at, status, symbol, source, start_at, end_at, params) "
+            "VALUES (?, 'RUNNING', ?, ?, ?, ?, ?)",
+            (now_iso(), symbol, source, to_iso(start_at), to_iso(end_at), json.dumps(params, default=str)))
+        return int(cursor.lastrowid)
+
+    def finish_backtest(self, backtest_id: int, status: str, summary: Mapping[str, Any] | None = None,
+                        result: Mapping[str, Any] | None = None, error: str | None = None) -> None:
+        self._execute(
+            "UPDATE backtests SET status = ?, finished_at = ?, summary = ?, result = ?, error = ? WHERE id = ?",
+            (status, now_iso(), json.dumps(summary, default=str) if summary is not None else None,
+             json.dumps(result, default=str) if result is not None else None, error, int(backtest_id)))
+
+    def get_backtest(self, backtest_id: int, with_result: bool = True) -> dict[str, Any] | None:
+        columns = "*" if with_result else ("id, created_at, finished_at, status, symbol, source, start_at, end_at, "
+                                             "params, summary, error")
+        row = self._fetchone(f"SELECT {columns} FROM backtests WHERE id = ?", (int(backtest_id),))
+        return self._decode_backtest(row)
+
+    def list_backtests(self, limit: int = 50, symbol: str | None = None,
+                       status: str | None = None) -> list[dict[str, Any]]:
+        clauses, params = [], []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._fetchall(
+            "SELECT id, created_at, finished_at, status, symbol, source, start_at, end_at, params, summary, error "
+            f"FROM backtests {where} ORDER BY id DESC LIMIT ?", (*params, int(limit)))
+        return [self._decode_backtest(row) for row in rows]
+
+    def delete_backtest(self, backtest_id: int) -> bool:
+        return self._execute("DELETE FROM backtests WHERE id = ?", (int(backtest_id),)).rowcount == 1
+
+    def prune_backtests(self, keep: int = 200) -> int:
+        """Delete finished runs beyond the newest ``keep`` (results can be large)."""
+        return self._execute(
+            "DELETE FROM backtests WHERE status != 'RUNNING' AND id NOT IN "
+            "(SELECT id FROM backtests ORDER BY id DESC LIMIT ?)", (int(keep),)).rowcount
+
+    def fail_stale_backtests(self) -> int:
+        """Runs left RUNNING by a crash/restart can never finish — mark them failed."""
+        return self._execute("UPDATE backtests SET status = 'FAILED', error = 'interrupted (terminal restarted)', "
+                             "finished_at = ? WHERE status = 'RUNNING'", (now_iso(),)).rowcount
+
+    @staticmethod
+    def _decode_backtest(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        for key in ("params", "summary", "result"):
+            if row.get(key):
+                try:
+                    row[key] = json.loads(row[key])
+                except (TypeError, ValueError):
+                    row[key] = None
+        return row
 
     # ---------------------------------------------------------------- logs --
     def insert_log(self, ts: str, level: str, source: str, message: str) -> None:

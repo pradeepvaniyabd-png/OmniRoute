@@ -183,6 +183,7 @@ class MT5Settings:
     deviation_points: int
     symbol_map: dict[str, str]
     symbol_suffix: str
+    allow_live_trading: bool = False
 
 
 @dataclass(frozen=True)
@@ -326,6 +327,8 @@ class AppSettings:
     chart_refresh_seconds: float
     chart_bars: int
     chart_timezone: str
+    backtest_workers: int = 0  # 0 = auto (CPU cores - 1, max 8); 1 = single process
+    demo_mode: bool = False  # demo.py: simulated market, isolated data folder, no credentials
 
 
 @dataclass(frozen=True)
@@ -573,14 +576,15 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         deviation_points=env.get_int("MAX_DEVIATION_POINTS", 20, 0, 10000),
         symbol_map={k: v.strip() for k, v in env.get_map("SYMBOL_MAP", "").items()},
         symbol_suffix=env.get_str("SYMBOL_SUFFIX"),
+        allow_live_trading=env.get_bool("ALLOW_LIVE_TRADING", False),
     )
 
     paper_sources = dict(DEFAULT_PAPER_SOURCES)
     paper_sources.update(env.get_map("PAPER_DATA_SOURCES", ""))
     for key, source in paper_sources.items():
-        if ":" not in source or source.split(":", 1)[0].lower() not in ("yahoo", "binance"):
-            raise ConfigError(f"PAPER_DATA_SOURCES: '{key}={source}' must be yahoo:<ticker> "
-                              "or binance:<pair>")
+        if ":" not in source or source.split(":", 1)[0].lower() not in ("yahoo", "binance", "mt5"):
+            raise ConfigError(f"PAPER_DATA_SOURCES: '{key}={source}' must be yahoo:<ticker>, "
+                              "binance:<pair> or mt5:<broker symbol>")
     paper = PaperSettings(
         starting_balance=env.get_float("PAPER_STARTING_BALANCE", 10000.0, 10.0, 1e9),
         leverage=env.get_float("PAPER_LEVERAGE", 100.0, 1.0, 3000.0),
@@ -749,6 +753,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         chart_refresh_seconds=env.get_float("CHART_REFRESH_SECONDS", 5.0, 1.0, 300.0),
         chart_bars=env.get_int("CHART_BARS", 300, 50, 2000),
         chart_timezone=env.get_tz("CHART_TIMEZONE", "Asia/Kolkata"),
+        backtest_workers=env.get_int("BACKTEST_WORKERS", 0, 0, 64),
+        demo_mode=env.get_bool("DEMO_MODE", False),
     )
 
     web = WebSettings(

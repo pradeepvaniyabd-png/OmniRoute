@@ -310,3 +310,62 @@ def test_paper_account_reset(rig):
     wiped = worker.reset_paper_account(clear_history=True)
     assert wiped["ok"] and wiped["trades"] >= 1 and worker.db.get_trades() == []
     assert any(e["title"] == "Paper account reset" for e in worker.events_since(0))
+
+
+def _live_rig(base_env, db, tmp_path, allow: bool):
+    env = {**base_env, "BROKER_MODE": "mt5", "SYMBOLS": "XAUUSD", "PAPER_DATA_SOURCES": "XAUUSD=yahoo:FAKE",
+           "REQUIRE_KILLZONE": "false", "DXY_FILTER": "false", "ENABLED_STRATEGIES": "sweep_mss_fvg",
+           "AUTO_START_BOT": "true", "NEWS_DIGEST_ENABLED": "false", "ALLOW_LIVE_TRADING": "true" if allow else "false"}
+    settings = load_settings(env)
+    last_closed_open = floor_time(datetime.now(UTC), 5) - timedelta(minutes=5)
+    now = datetime.now(UTC)
+    feed = FakeFeed({"M5": bullish_frame(last_closed_open - timedelta(minutes=5 * 23)), "M15": trend_frame(now, 15),
+                     "H1": trend_frame(now, 60), "H4": trend_frame(now, 240, n=60)}, mid=2000.5)
+    broker = PaperBroker(settings, db, feed)
+    real = dataclasses.replace(PaperBroker.get_account(broker), trade_mode="REAL")
+    broker.get_account = lambda: dataclasses.replace(real, balance=PaperBroker.get_account(broker).balance)
+    telegram = TelegramBroadcaster(settings.telegram, db, mode_label="LIVE")
+    worker = TradingWorker(settings, db, broker=broker, telegram=telegram,
+                           news=ForexFactoryEngine(settings.news, tmp_path / "ff"), acquire_lock=False)
+    broker.connect()
+    return worker
+
+
+def test_real_account_locks_automated_trading(base_env, db, tmp_path):
+    worker = _live_rig(base_env, db, tmp_path, allow=False)
+    worker._protect_cycle()
+    snapshot = worker.get_snapshot()
+    assert snapshot["bot_status"] == "LIVE LOCKED" and "ALLOW_LIVE_TRADING" in snapshot["status_reason"]
+    assert snapshot["account"]["trade_mode"] == "REAL"
+    worker.runtime.bot_enabled = False
+    assert worker.start_bot("test") == "LIVE LOCKED" and worker.runtime.bot_enabled is False
+    worker.runtime.bot_enabled = True  # e.g. AUTO_START_BOT=true: the lock still blocks execution
+    worker._scan_cycle()
+    assert worker.db.get_trades() == []
+    assert any("locked" in (s.get("reason") or "") for s in worker.db.get_recent_signals())
+    assert any(e["title"] == "Live trading locked" for e in worker.events_since(0))
+
+
+def test_explicit_opt_in_allows_real_account_trading(base_env, db, tmp_path):
+    worker = _live_rig(base_env, db, tmp_path, allow=True)
+    worker._protect_cycle()
+    assert worker.get_snapshot()["bot_status"] == "RUNNING"
+    worker._scan_cycle()
+    assert len(worker.db.get_trades()) == 1
+
+
+def test_history_broker_is_shared_only_when_mt5_is_in_use(rig):
+    from types import SimpleNamespace
+
+    worker = rig[0]
+    assert worker.history_broker() is None  # paper broker on public feeds: nothing to share
+    original = worker.broker
+    try:
+        live = SimpleNamespace(mode="mt5")
+        worker.broker = live
+        assert worker.history_broker() is live
+        terminal = object()
+        worker.broker = SimpleNamespace(mode="paper", feed=SimpleNamespace(mt5_broker=lambda: terminal))
+        assert worker.history_broker() is terminal
+    finally:
+        worker.broker = original
