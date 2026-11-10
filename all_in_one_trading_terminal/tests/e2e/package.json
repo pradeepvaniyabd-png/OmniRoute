@@ -1,0 +1,12 @@
+{
+  "name": "quant-super-terminal-e2e",
+  "private": true,
+  "description": "Browser smoke tests for the web terminal (run against python demo.py)",
+  "scripts": {
+    "setup": "playwright install chromium",
+    "test": "node smoke.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.48.2"
+  }
+}
